@@ -42,6 +42,9 @@ export interface ChatEntry extends ParsedFoodEntry {
   // meal" prompt even though this entry already resolved (e.g. a personal recipe
   // combined from ingredients the user just listed).
   offerSaveAsMeal?: boolean;
+  // UI-only hint: the brand/manufacturer for a food matched from USDA FoodData
+  // Central's Branded Foods dataset, shown as secondary text under the food name.
+  sourceBrand?: string;
 }
 
 export interface ChatMessage {

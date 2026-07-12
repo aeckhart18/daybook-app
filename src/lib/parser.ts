@@ -1,11 +1,17 @@
 import { inferMealType } from '@/lib/date';
 import { FOOD_TABLE_BY_SPECIFICITY, type FoodTableEntry } from '@/lib/foodTable';
+import { searchUsdaFood, type UsdaFoodMatch } from '@/lib/usda';
 import type { FoodEntry, ParsedFoodEntry, SavedMeal } from '@/types';
 
 export interface ParseContext {
   savedMeals: SavedMeal[];
   yesterdayFood: FoodEntry[];
 }
+
+// A superset of ParsedFoodEntry carrying UI-only metadata (not part of the spec's
+// Food Entry shape) that only a USDA match can populate. Structurally assignable
+// anywhere a plain ParsedFoodEntry is expected.
+export type ParsedFoodEntryResult = ParsedFoodEntry & { sourceBrand?: string };
 
 const DEFAULT_CONTEXT: ParseContext = { savedMeals: [], yesterdayFood: [] };
 
@@ -43,12 +49,35 @@ const FILLER_WORDS = new Set([
   'my',
   'the',
   'i',
+  // Generic packaging/container words — "a can of sardines" is about the sardines,
+  // not the can, and leaving these in a search query can pull in unrelated products
+  // (e.g. "can" + "no salt added" once matched canned beans instead of sardines).
+  'can',
+  'cans',
+  'jar',
+  'bottle',
+  'box',
+  'bag',
+  'package',
+  'packet',
+  'container',
+  'tin',
   'to',
 ]);
 
 const QUANTITY_PATTERN =
   /(\d+(?:\.\d+)?)\s*(oz|ounces?|g|grams?|cups?|slices?|tbsp|tablespoons?|tsp|teaspoons?|pieces?|eggs?|bananas?|apples?)\b/i;
 const INDEFINITE_ARTICLE_PATTERN = /\b(a|an)\b/i;
+
+// egg/banana/apple double as both the "unit" in the pattern above AND the food's own
+// name — unlike a true unit (oz, cup, slice, ...), removing the whole match for these
+// would destroy the only word identifying the food ("2 eggs" -> "" instead of "eggs").
+const SELF_NAMING_UNITS = new Set(['egg', 'eggs', 'banana', 'bananas', 'apple', 'apples']);
+
+// Real-world typical weight of "1" of a self-naming unit — used to convert a count
+// ("2 eggs") into grams when a USDA match has no native per-unit serving size
+// (Foundation/SR Legacy reports per 100g generically, not "per egg").
+const SELF_NAMING_GRAMS: Record<string, number> = { egg: 50, banana: 118, apple: 182 };
 
 // Spoken/casual text often uses number words instead of digits ("three eggs" rather
 // than "3 eggs"), and unlike the digit+unit pattern above, the count word isn't
@@ -82,11 +111,27 @@ const SEGMENT_PATTERN = new RegExp(
   'gi',
 );
 
+// A comma before a qualifying descriptor ("sardines in water, no salt added") isn't
+// a list separator the way "eggs, toast" is — it's still describing the same food.
+// Any segment starting with one of these phrases gets merged back into the segment
+// before it rather than treated as a standalone (and inevitably unrecognized) item.
+const CONTINUATION_PATTERN = /^(no\s+\w+|low\s+\w+|reduced\s+\w+|unsalted\b|fat.?free\b|sugar.?free\b|gluten.?free\b|packed in\b|in (water|oil|juice)\b)/i;
+
 function segmentText(raw: string): string[] {
-  return raw
+  const rawSegments = raw
     .split(SEGMENT_PATTERN)
     .map((segment) => segment.trim())
     .filter((segment) => segment.length > 0);
+
+  const merged: string[] = [];
+  for (const segment of rawSegments) {
+    if (merged.length > 0 && CONTINUATION_PATTERN.test(segment)) {
+      merged[merged.length - 1] = `${merged[merged.length - 1]} ${segment}`;
+    } else {
+      merged.push(segment);
+    }
+  }
+  return merged;
 }
 
 const NON_FOOD_PATTERN = new RegExp(`\\b(${NON_FOOD_KEYWORDS.join('|')})\\b`, 'i');
@@ -112,10 +157,14 @@ interface ExtractedQuantity {
 function extractQuantity(segment: string): { remainder: string; quantity: ExtractedQuantity } {
   const numberMatch = segment.match(QUANTITY_PATTERN);
   if (numberMatch) {
-    const remainder = segment.slice(0, numberMatch.index) + segment.slice(numberMatch.index! + numberMatch[0].length);
+    const unit = numberMatch[2].toLowerCase();
+    // For a self-naming unit, only remove the number itself so the noun stays in the
+    // remainder for food matching (e.g. "2 eggs" -> remainder "eggs", not "").
+    const removeLength = SELF_NAMING_UNITS.has(unit) ? numberMatch[1].length : numberMatch[0].length;
+    const remainder = segment.slice(0, numberMatch.index) + segment.slice(numberMatch.index! + removeLength);
     return {
       remainder,
-      quantity: { quantity_label: numberMatch[0].trim(), amount: parseFloat(numberMatch[1]), unit: numberMatch[2].toLowerCase() },
+      quantity: { quantity_label: numberMatch[0].trim(), amount: parseFloat(numberMatch[1]), unit },
     };
   }
 
@@ -249,7 +298,71 @@ function buildEntryFromSavedMeal(meal: SavedMeal, rawTranscript: string): Parsed
   };
 }
 
-function extractFields(segment: string, rawTranscript: string, context: ParseContext): ParsedFoodEntry {
+function computeUsdaMultiplier(quantity: ExtractedQuantity, match: UsdaFoodMatch, cleanedLower: string): number {
+  if (quantity.amount === null || quantity.unit === null) return 1;
+
+  if ((quantity.unit === 'oz' || quantity.unit.startsWith('ounce')) && match.gramsPerServing) {
+    return (quantity.amount * GRAMS_PER_OZ) / match.gramsPerServing;
+  }
+  if ((quantity.unit === 'g' || quantity.unit.startsWith('gram')) && match.gramsPerServing) {
+    return quantity.amount / match.gramsPerServing;
+  }
+
+  // Count-based quantity ("2 eggs"): a Branded match's gramsPerServing already IS
+  // "1 unit" (a real label serving, e.g. "1 EGG" = 44g), so the count multiplies
+  // directly. A generic 100g-baseline match (Foundation/SR Legacy) has no such
+  // per-unit reference, so convert the count through a real-world typical weight
+  // for that food first, then scale against the 100g baseline.
+  if (match.gramsPerServingIsGeneric100g && match.gramsPerServing) {
+    for (const [word, grams] of Object.entries(SELF_NAMING_GRAMS)) {
+      if (cleanedLower.includes(word)) {
+        return (quantity.amount * grams) / match.gramsPerServing;
+      }
+    }
+    // No reliable per-unit weight for this food and no stated weight either —
+    // best effort is to treat the 100g reference as roughly "1 serving" rather
+    // than guessing a multiplier that could be wildly wrong in either direction.
+    return 1;
+  }
+
+  return quantity.amount;
+}
+
+function buildEntryFromUsda(
+  match: UsdaFoodMatch,
+  quantity: ExtractedQuantity,
+  cleaned: string,
+  rawTranscript: string,
+): ParsedFoodEntryResult {
+  const multiplier = computeUsdaMultiplier(quantity, match, cleaned.toLowerCase());
+  const p = match.perServing;
+  return {
+    raw_transcript: rawTranscript,
+    meal_type: inferMealType(),
+    // Show what the user actually typed, not USDA's often-all-caps/brand-specific
+    // description — brandOwner is surfaced separately via sourceBrand.
+    food_name: titleCase(cleaned) || titleCase(match.description),
+    quantity_label: quantity.quantity_label,
+    calories: Math.round(p.calories * multiplier),
+    protein_g: Math.round(p.protein_g * multiplier * 10) / 10,
+    carbs_g: Math.round(p.carbs_g * multiplier * 10) / 10,
+    fat_g: Math.round(p.fat_g * multiplier * 10) / 10,
+    fiber_g: Math.round(p.fiber_g * multiplier * 10) / 10,
+    sugar_g: Math.round(p.sugar_g * multiplier * 10) / 10,
+    sodium_mg: Math.round(p.sodium_mg * multiplier),
+    saturated_fat_g: Math.round(p.saturated_fat_g * multiplier * 10) / 10,
+    vitamin_c_mg: Math.round(p.vitamin_c_mg * multiplier * 10) / 10,
+    vitamin_d_mcg: Math.round(p.vitamin_d_mcg * multiplier * 10) / 10,
+    calcium_mg: Math.round(p.calcium_mg * multiplier),
+    iron_mg: Math.round(p.iron_mg * multiplier * 10) / 10,
+    potassium_mg: Math.round(p.potassium_mg * multiplier),
+    confidence: 'high',
+    needs_recipe: false,
+    sourceBrand: match.brandOwner ?? undefined,
+  };
+}
+
+async function extractFields(segment: string, rawTranscript: string, context: ParseContext): Promise<ParsedFoodEntryResult> {
   const { remainder, quantity } = extractQuantity(segment);
   const cleaned = stripFillerWords(remainder);
   const cleanedLower = cleaned.toLowerCase();
@@ -265,6 +378,14 @@ function extractFields(segment: string, rawTranscript: string, context: ParseCon
 
   const savedMeal = findSavedMealMatch(cleanedLower, context.savedMeals);
   if (savedMeal) return buildEntryFromSavedMeal(savedMeal, rawTranscript);
+
+  // Live food-database lookup, ahead of the local FOOD_TABLE — most accurate/current
+  // data first, with the offline-friendly local table as the fallback below when this
+  // returns null (no key configured, no match, or any network failure).
+  if (cleanedLower.length > 0) {
+    const usdaMatch = await searchUsdaFood(cleanedLower);
+    if (usdaMatch) return buildEntryFromUsda(usdaMatch, quantity, cleaned, rawTranscript);
+  }
 
   const match = findFoodMatch(cleanedLower);
 
@@ -323,14 +444,18 @@ function extractFields(segment: string, rawTranscript: string, context: ParseCon
  * confirm cards, storage) is written against this function's return shape, so a real
  * LLM-backed implementation can replace the body later without touching callers.
  */
-export function parseLogText(raw: string, context: ParseContext = DEFAULT_CONTEXT): ParsedFoodEntry[] {
-  return segmentText(raw)
+export async function parseLogText(raw: string, context: ParseContext = DEFAULT_CONTEXT): Promise<ParsedFoodEntryResult[]> {
+  const segments = segmentText(raw)
     .filter((segment) => !isNonFoodSegment(segment))
     // A segment that's nothing but filler words (e.g. a stray leading "I" left over
     // from splitting before a verb boundary, as in "I had...") isn't a food mention
     // at all — drop it here rather than letting it fall through to "Unknown item".
-    .filter((segment) => stripFillerWords(segment).length > 0)
-    .map((segment) => extractFields(segment, raw, context));
+    .filter((segment) => stripFillerWords(segment).length > 0);
+
+  // Resolve all segments concurrently — a message can name multiple foods, each
+  // needing its own network lookup, so this keeps total latency down to the slowest
+  // single lookup rather than the sum of all of them.
+  return Promise.all(segments.map((segment) => extractFields(segment, raw, context)));
 }
 
 function parseQuantityLabel(label: string | null): ExtractedQuantity {

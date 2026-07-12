@@ -60,6 +60,11 @@ export function FoodConfirmCard({ entry, onConfirm, onDismiss }: FoodConfirmCard
             </ThemedText>
           ) : null}
         </View>
+        {entry.sourceBrand ? (
+          <ThemedText type="small" themeColor="textSecondary">
+            {entry.sourceBrand}
+          </ThemedText>
+        ) : null}
         <ThemedText type="small" themeColor="textSecondary">
           {entry.calories} kcal · P {entry.protein_g}g · C {entry.carbs_g}g · F {entry.fat_g}g
         </ThemedText>
@@ -93,6 +98,12 @@ export function FoodConfirmCard({ entry, onConfirm, onDismiss }: FoodConfirmCard
       {needsAttention ? (
         <ThemedText type="small" themeColor="textSecondary">
           {entry.needs_recipe ? "Didn't recognize this — fill in the details:" : 'Low confidence — please check:'}
+        </ThemedText>
+      ) : null}
+
+      {entry.sourceBrand ? (
+        <ThemedText type="small" themeColor="textSecondary">
+          {entry.sourceBrand}
         </ThemedText>
       ) : null}
 

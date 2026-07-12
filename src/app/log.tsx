@@ -122,11 +122,19 @@ export default function LogScreen() {
       return;
     }
 
+    // A USDA lookup is a real network call — show an immediate "…" placeholder so the
+    // chat doesn't feel frozen while it resolves. Only shown in-memory (setMessages),
+    // never persisted to storage — the final persist below writes the real result in
+    // its place, keyed to the same message id so the card doesn't visually jump.
+    const assistantId = generateId();
+    const loadingMessage: ChatMessage = { id: assistantId, role: 'assistant', text: '…', timestamp: now };
+    setMessages([...messages, userMessage, loadingMessage]);
+
     const [savedMeals, yesterdayFood] = await Promise.all([
       getSavedMeals(),
       getDayLog(dayKey(new Date(Date.now() - 86400000))).then((log) => log.food),
     ]);
-    const parsed = parseLogText(text, { savedMeals, yesterdayFood });
+    const parsed = await parseLogText(text, { savedMeals, yesterdayFood });
     const unmatched = parsed.filter((entry) => entry.needs_recipe);
     const resolved = parsed.filter((entry) => !entry.needs_recipe);
 
@@ -136,7 +144,7 @@ export default function LogScreen() {
     setPendingRecipeRequest(unmatched.length > 0 ? { foodName: unmatched[0].food_name } : null);
 
     const assistantMessage: ChatMessage = {
-      id: generateId(),
+      id: assistantId,
       role: 'assistant',
       text: generateReplyText(parsed),
       timestamp: now,
