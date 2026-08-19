@@ -1,98 +1,114 @@
-import * as Device from 'expo-device';
-import { Platform, StyleSheet } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { useCallback, useEffect, useState } from 'react';
+import { useFocusEffect } from 'expo-router';
+import { ScrollView, StyleSheet } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { AnimatedIcon } from '@/components/animated-icon';
-import { HintRow } from '@/components/hint-row';
+import { EntryListItem } from '@/components/home/entry-list-item';
+import { MacroSummary } from '@/components/home/macro-summary';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
-import { WebBadge } from '@/components/web-badge';
-import { BottomTabInset, MaxContentWidth, Spacing } from '@/constants/theme';
-
-function getDevMenuHint() {
-  if (Platform.OS === 'web') {
-    return <ThemedText type="small">use browser devtools</ThemedText>;
-  }
-  if (Device.isDevice) {
-    return (
-      <ThemedText type="small">
-        shake device or press <ThemedText type="code">m</ThemedText> in terminal
-      </ThemedText>
-    );
-  }
-  const shortcut = Platform.OS === 'android' ? 'cmd+m (or ctrl+m)' : 'cmd+d';
-  return (
-    <ThemedText type="small">
-      press <ThemedText type="code">{shortcut}</ThemedText>
-    </ThemedText>
-  );
-}
+import { BottomTabInset, Spacing } from '@/constants/theme';
+import { dayKey, formatDisplayDate } from '@/lib/date';
+import { getDayLog } from '@/lib/storage';
+import type { FoodEntry } from '@/types';
 
 export default function HomeScreen() {
-  return (
-    <ThemedView style={styles.container}>
-      <SafeAreaView style={styles.safeArea}>
-        <ThemedView style={styles.heroSection}>
-          <AnimatedIcon />
-          <ThemedText type="title" style={styles.title}>
-            Welcome to&nbsp;Expo
-          </ThemedText>
-        </ThemedView>
+  const insets = useSafeAreaInsets();
+  const [entries, setEntries] = useState<FoodEntry[]>([]);
+  const [currentDayKey, setCurrentDayKey] = useState(dayKey());
 
-        <ThemedText type="code" style={styles.code}>
-          get started
+  function loadToday() {
+    const key = dayKey();
+    setCurrentDayKey(key);
+    getDayLog(key).then((log) => setEntries(log.food));
+  }
+
+  useFocusEffect(
+    useCallback(() => {
+      loadToday();
+    }, []),
+  );
+
+  useEffect(() => {
+    // If this screen is left open across midnight, refresh on its own rather than
+    // waiting for the next tab focus — a new day should show up clean immediately.
+    const interval = setInterval(() => {
+      if (dayKey() !== currentDayKey) loadToday();
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [currentDayKey]);
+
+  const rawTotals = entries.reduce(
+    (acc, entry) => ({
+      calories: acc.calories + entry.calories,
+      protein_g: acc.protein_g + entry.protein_g,
+      carbs_g: acc.carbs_g + entry.carbs_g,
+      fat_g: acc.fat_g + entry.fat_g,
+    }),
+    { calories: 0, protein_g: 0, carbs_g: 0, fat_g: 0 },
+  );
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+  const totals = {
+    calories: Math.round(rawTotals.calories),
+    protein_g: round1(rawTotals.protein_g),
+    carbs_g: round1(rawTotals.carbs_g),
+    fat_g: round1(rawTotals.fat_g),
+  };
+
+  return (
+    <ThemedView style={styles.flex}>
+      <ScrollView
+        contentContainerStyle={[
+          styles.content,
+          { paddingTop: insets.top + Spacing.three, paddingBottom: insets.bottom + BottomTabInset + Spacing.three },
+        ]}>
+        <ThemedText type="subtitle" style={styles.title}>
+          Today
+        </ThemedText>
+        <ThemedText type="small" themeColor="textSecondary" style={styles.dateText}>
+          {formatDisplayDate()}
         </ThemedText>
 
-        <ThemedView type="backgroundElement" style={styles.stepContainer}>
-          <HintRow
-            title="Try editing"
-            hint={<ThemedText type="code">src/app/index.tsx</ThemedText>}
-          />
-          <HintRow title="Dev tools" hint={getDevMenuHint()} />
-          <HintRow
-            title="Fresh start"
-            hint={<ThemedText type="code">npm run reset-project</ThemedText>}
-          />
-        </ThemedView>
+        <MacroSummary {...totals} />
 
-        {Platform.OS === 'web' && <WebBadge />}
-      </SafeAreaView>
+        <ThemedText type="smallBold" style={styles.sectionTitle}>
+          Entries
+        </ThemedText>
+
+        {entries.length === 0 ? (
+          <ThemedText type="small" themeColor="textSecondary">
+            No entries yet today — head to the Log tab to add one.
+          </ThemedText>
+        ) : (
+          <ThemedView style={styles.entryList}>
+            {entries.map((entry) => (
+              <EntryListItem key={entry.id} entry={entry} />
+            ))}
+          </ThemedView>
+        )}
+      </ScrollView>
     </ThemedView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  flex: {
     flex: 1,
-    justifyContent: 'center',
-    flexDirection: 'row',
   },
-  safeArea: {
-    flex: 1,
-    paddingHorizontal: Spacing.four,
-    alignItems: 'center',
+  content: {
+    paddingHorizontal: Spacing.three,
     gap: Spacing.three,
-    paddingBottom: BottomTabInset + Spacing.three,
-    maxWidth: MaxContentWidth,
-  },
-  heroSection: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    flex: 1,
-    paddingHorizontal: Spacing.four,
-    gap: Spacing.four,
   },
   title: {
-    textAlign: 'center',
+    marginBottom: Spacing.one,
   },
-  code: {
-    textTransform: 'uppercase',
+  dateText: {
+    marginTop: -Spacing.two,
   },
-  stepContainer: {
-    gap: Spacing.three,
-    alignSelf: 'stretch',
-    paddingHorizontal: Spacing.three,
-    paddingVertical: Spacing.four,
-    borderRadius: Spacing.four,
+  sectionTitle: {
+    marginTop: Spacing.two,
+  },
+  entryList: {
+    gap: Spacing.two,
   },
 });
